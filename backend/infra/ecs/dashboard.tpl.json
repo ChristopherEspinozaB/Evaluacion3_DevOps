@@ -9,8 +9,8 @@
         "stat": "Average",
         "period": 60,
         "metrics": [
-          ["AWS/ECS", "CPUUtilized", "ServiceName", "supletanes-app", "ClusterName", "${CLUSTER}"],
-          ["AWS/ECS", "MemoryUtilized", "ServiceName", "supletanes-app", "ClusterName", "${CLUSTER}"]
+          ["AWS/ECS", "CPUUtilization", "ServiceName", "supletanes-app", "ClusterName", "${CLUSTER}"],
+          ["AWS/ECS", "MemoryUtilization", "ServiceName", "supletanes-app", "ClusterName", "${CLUSTER}"]
         ]
       }
     },

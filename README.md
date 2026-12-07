@@ -8,13 +8,13 @@ Aplicación móvil diseñada para ayudar a los usuarios a gestionar su inventari
 
 ## Repositorio y estructura del proyecto
 
-- Ramas del repositorio: `main`, `feature/*` y `hotfix/*` (con pipeline CI/CD sobre `main`)
+- Ramas del repositorio: `main`, `develop`, `feature/*` y `hotfix/*`
 - Frontend Android: `frontend/`
 - Backend Spring Boot: `backend/`
 - Workflow CI/CD: `.github/workflows/main.yml`
 - Dockerfile: `backend/Dockerfile`
 - Infraestructura AWS ECS: `backend/infra/ecs/`
-- Evidencias Evaluación 3 / EFT: `docs/evidencias/`
+- Evidencias Evaluación 3 / EFT: `docs/evidencia/`
 
 ## Aplicación y documentación de la API
 
@@ -97,65 +97,53 @@ El proyecto utiliza **GitHub Actions** (`.github/workflows/main.yml`) para autom
 
 ### Estrategia de ramas y flujo colaborativo
 
-- **`main`**: Rama principal del repositorio sobre la que opera el pipeline CI/CD y donde se integran cambios mediante **Pull Requests**.
-- **`feature/*`**: Ramas temporales para el desarrollo de nuevas funcionalidades o mejoras.
-- **`hotfix/*`**: Ramas temporales para correcciones urgentes.
-- **Trazabilidad**: El trabajo se gestiona mediante *Pull Requests* y commits descriptivos que documentan el propósito de cada cambio y mantienen el historial del repositorio.
+- **`main`**: rama de producción. Recibe cambios mediante Pull Requests y despliega tras la aprobación del entorno `production`.
+- **`develop`**: rama de integración. Cada push ejecuta las pruebas y el análisis de Trivy.
+- **`feature/*`**: ramas temporales para nuevas funcionalidades.
+- **`hotfix/*`**: ramas temporales para correcciones urgentes.
+- **Trazabilidad**: el trabajo se gestiona mediante Pull Requests y commits descriptivos que documentan el propósito de cada cambio.
 
-### Flujo completo del pipeline (Commit a ECS Fargate + Service Connect)
+### Flujo completo del pipeline
 
-1. **Disparador y control de rama (`push` y `pull_request` hacia `main`):**
-  - Cada `pull_request` hacia `main` ejecuta obligatoriamente el job `1. Calidad, Cobertura y Seguridad (Policy Gate)`. Mediante reglas de protección de rama (*Branch Protection Rules*), GitHub bloquea el botón de *Merge* si este job falla.
-  - Al integrar cambios en `main` (`push`), se ejecuta primero el *Policy Gate* y, solo si supera todas las validaciones, se habilita el job `2. Build, Auditoría Contenedor y Despliegue en AWS ECS`.
-2. **Pruebas unitarias y cálculo de cobertura (Maven + JaCoCo):**
-  - Se configura JDK 21 (Temurin) y se ejecuta `mvn test jacoco:report` dentro de `backend/`.
-  - Un script extrae el porcentaje de cobertura de instrucciones desde `target/site/jacoco/jacoco.csv` y lo exporta como salida del job (`coverage`).
-3. **Análisis estático y Quality Gate (SonarCloud — Bloqueante):**
-  - Se ejecuta `mvn sonar:sonar -Dsonar.qualitygate.wait=true`. El pipeline espera el veredicto de SonarCloud sobre código nuevo, bugs, vulnerabilidades y cobertura; si el Quality Gate falla, el flujo se detiene.
-4. **Auditoría de vulnerabilidades en código y dependencias (Trivy — Bloqueante):**
-  - Se ejecuta `trivy fs --severity CRITICAL,HIGH --exit-code 1 backend`, deteniendo el pipeline ante hallazgos críticos o altos antes de construir la imagen.
-5. **Construcción, auditoría de imagen y publicación en Amazon ECR:**
-  - En el segundo job, tras autenticar credenciales AWS (`us-east-1`), se construye la imagen Docker de `./backend` etiquetada con `${{ github.sha }}` (con usuario no root `UID 10001` y `curl` para comprobaciones de salud).
-  - Antes de subirla al registro, se audita la imagen compilada mediante `trivy image --severity CRITICAL --ignore-unfixed --exit-code 1` y, si aprueba, se publica en el repositorio **Amazon ECR** (`supletanes-app`).
-6. **Orquestación en AWS ECS Fargate + Service Connect:**
-  - El script `backend/infra/ecs/render.sh` genera las definiciones de tareas y servicios (`td-mysql.json`, `td-app.json`, `td-client.json` y sus respectivos `svc-*.json`).
-  - Se registran las definiciones de tareas y se despliegan/actualizan los servicios en el clúster `supletanes-ecs` bajo el namespace interno `supletanes.local` (**ECS Service Connect**), permitiendo la comunicación por nombre de servicio entre `supletanes-app`, `mysql` y `client`.
-  - Se espera la estabilización de cada servicio mediante `aws ecs wait services-stable`.
-7. **Observabilidad y métricas personalizadas (AWS CloudWatch):**
-  - Se actualiza el dashboard `Dashboard-Mesh-supletanes` (`aws cloudwatch put-dashboard`) y se publican métricas personalizadas bajo el namespace `Supletanes/CICD`: duración del despliegue (`DeploymentDurationSeconds`) y porcentaje de cobertura (`TestCoveragePercent`).
+1. **Disparadores:** push a `main` y `develop`, y Pull Requests hacia `main`. El despliegue solo ocurre con push a `main`. Las reglas de protección de rama bloquean el *Merge* si falla el *Policy Gate*.
+2. **Pruebas unitarias y cobertura:** se ejecuta `mvn test jacoco:report` dentro de un contenedor Maven con JDK 21 y se extrae la cobertura de instrucciones.
+3. **Análisis estático (SonarCloud, bloqueante):** se ejecuta en `main` y en Pull Requests hacia `main`, esperando el resultado del Quality Gate (se omite en `develop` y en ejecuciones de Dependabot).
+4. **Vulnerabilidades y secretos (Trivy, bloqueante):** `trivy fs --severity CRITICAL,HIGH --exit-code 1 backend`.
+5. **Build y auditoría de imagen:** se construye la imagen etiquetada con el SHA del commit y se analiza con `trivy image --severity CRITICAL --ignore-unfixed --exit-code 1`.
+6. **Pruebas de aceptación:** se levantan MySQL y la aplicación en contenedores y se validan `/actuator/health` y `/api/productos`.
+7. **Publicación:** si todo aprueba, la imagen se publica en Amazon ECR (`supletanes-app`).
+8. **Orquestación:** `render.sh` genera las definiciones y se despliegan los servicios `supletanes-app`, `mysql` y `client` en el clúster `supletanes-ecs`, comunicados mediante ECS Service Connect (`supletanes.local`).
+9. **Observabilidad:** se actualiza el dashboard `Dashboard-Mesh-supletanes` y se publican las métricas `DeploymentDurationSeconds` y `TestCoveragePercent`.
 
 ### Herramientas y entornos
 
 | Herramienta | Función |
 |---|---|
-| GitHub, Ramas (`main`, `feature/*`, `hotfix/*`), PRs y Branch Protection | Control de versiones, flujo colaborativo y bloqueo de *Merge* hacia `main` |
-| GitHub Actions | Orquestación automatizada del pipeline CI/CD |
-| Maven y JaCoCo | Compilación, pruebas unitarias y reporte de cobertura |
-| SonarCloud | Análisis estático de código y *Quality Gate* bloqueante |
-| Trivy | Auditoría de vulnerabilidades en código/dependencias (`fs`) e imagen Docker (`image`) |
-| Docker y Amazon ECR | Empaquetado (usuario no root `UID 10001` + `curl`) y almacenamiento versionado por SHA de commit |
-| AWS ECS Fargate + Service Connect | Orquestación de contenedores (`supletanes-app`, `mysql`, `client`) y descubrimiento de servicios en `supletanes.local` |
-| AWS CloudWatch | Logs de contenedores, alarmas (`Supletanes-5XX-Critico`), métricas personalizadas y dashboard (`Dashboard-Mesh-supletanes`) |
-| MySQL / PostgreSQL | Persistencia de datos en ECS Fargate / Railway |
+| GitHub, ramas, PRs y protección de ramas | Control de versiones y flujo colaborativo |
+| GitHub Actions y Environments | Pipeline CI/CD y aprobación del despliegue |
+| Dependabot | Actualización de dependencias |
+| Maven y JaCoCo | Compilación, pruebas unitarias y cobertura |
+| SonarCloud | Análisis estático y Quality Gate bloqueante |
+| Trivy | Auditoría de código, dependencias, secretos e imagen |
+| Docker y Amazon ECR | Empaquetado (usuario no root `UID 10001`) y versionado por SHA |
+| AWS ECS Fargate + Service Connect | Orquestación y descubrimiento de servicios |
+| AWS CloudWatch | Logs, alarma `Supletanes-5XX-Critico`, métricas y dashboard |
+| MySQL / PostgreSQL | Persistencia en ECS Fargate / Railway |
 
-### Evidencias de Ejecución, Despliegue y Bloqueo (IE1, IE2, IE3, IE5, IE6)
+### Evidencias
 
-> *(Ajustar nombres de archivo según las capturas guardadas en `docs/evidencias/`)*
-
-- **Pipeline CI/CD completo en verde en `main`:**
-  ![Pipeline CI/CD en verde](docs/evidencias/pipeline-verde.png)
-- **Servicios activos en AWS ECS Fargate + Service Connect (`supletanes-ecs`):**
-  ![Servicios ECS Fargate](docs/evidencias/ecs-servicios.png)
-- **Dashboard de observabilidad en AWS CloudWatch (`Dashboard-Mesh-supletanes`):**
-  ![Dashboard CloudWatch](docs/evidencias/cloudwatch-dashboard.png)
-- **Alarma `Supletanes-5XX-Critico` activada ante caída simulada de MySQL (`503 Service Unavailable`):**
-  ![Alarma 5XX CloudWatch](docs/evidencias/cloudwatch-alarma-5xx.png)
-- **Bloqueo automático del Policy Gate en Pull Request ante falla de calidad/seguridad (IE6):**
-  ![Bloqueo Policy Gate PR](docs/evidencias/policy-gate-bloqueo.png)
+![Pipeline](docs/evidencia/Pipeline.png)
+![Servicios ECS](docs/evidencia/ECS.png)
+![API](docs/evidencia/API.png)
+![Dashboard CloudWatch](docs/evidencia/Dashboard.png)
+![Logs](docs/evidencia/Logs.png)
+![Alarma](docs/evidencia/Alarma%20SNS.png)
+![Correo de alarma](docs/evidencia/Alarma%20SNS%20-%20Correo.png)
+![Bloqueo por fallo en pruebas](docs/evidencia/Fallo%20en%20test.png)
 
 ---
 
-## 2. Toma de Decisiones Técnicas (IE4)
+## 2. Toma de Decisiones Técnicas
 
 La integración de métricas en **AWS CloudWatch** (`Dashboard-Mesh-supletanes` y namespace `Supletanes/CICD`) junto con los reportes del pipeline permite tomar decisiones operativas y de ingeniería basadas en evidencia:
 
@@ -172,19 +160,15 @@ La integración de métricas en **AWS CloudWatch** (`Dashboard-Mesh-supletanes` 
 
 ## 3. Declaración de Uso de Inteligencia Artificial
 
-Se utilizaron herramientas de apoyo basadas en Inteligencia Artificial únicamente para consultar sintaxis puntual de comandos (AWS CLI y expresiones en GitHub Actions) y revisar la redacción técnica de este documento. Todas las configuraciones, pruebas y análisis técnicos fueron desarrollados y validados directamente por el equipo en el entorno real de AWS y GitHub.
+Se utilizaron herramientas de Inteligencia Artificial, entre ellas Claude (Anthropic), para consultar sintaxis, revisar el proyecto, generar y corregir código de configuración (workflow de GitHub Actions, dashboard de CloudWatch y propiedades) y redactar partes de esta documentación.
 
 ---
 
-## 4. Reflexiones Individuales Obligatorias (sin IA)
+## 4. Reflexión Individual
 
-### Reflexión — Christopher Espinoza
+### Christopher Espinoza
 
-> *[Completar aquí con tu reflexión personal redactada sin apoyo de IA, explicando tu aprendizaje y aporte técnico al proyecto].*
-
-### Reflexión — [Nombre del segundo integrante]
-
-> *[Completar aquí con la reflexión personal del segundo integrante redactada sin apoyo de IA, explicando su aprendizaje y aporte técnico al proyecto].*
+Terminando el examen me pude dar cuenta de la importancia de cada proceso, durante cada evaluación se fueron agregando pequeñas cosas que a lo largo del tiempo fueron evolucionando y me permitieron controlar mi propio proyecto de una mejor forma, sobre todo la parte de integración con AWS, considero que todo el trabajo realizado forma una gran importancia en todo desarrollo que planea llegar lejos, ya que facilita el trabajo y permite visualizar de mejor manera como funciona.
 
 ---
 
@@ -207,24 +191,24 @@ Se utilizaron herramientas de apoyo basadas en Inteligencia Artificial únicamen
 
 ### Ejecución del pipeline
 
-**Flujo normal en `main`:**
+**Flujo normal:**
 
-1. Realizar un commit o integrar un Pull Request aprobado en `main`.
-2. Abrir la pestaña **Actions** en GitHub.
-3. Revisar la ejecución de `1. Calidad, Cobertura y Seguridad (Policy Gate)` (JaCoCo, SonarCloud y Trivy) y `2. Build, Auditoría Contenedor y Despliegue en AWS ECS`.
-4. Verificar los servicios activos en AWS ECS y las métricas en el dashboard `Dashboard-Mesh-supletanes` de CloudWatch.
+1. Integrar una rama `feature/*` en `develop`.
+2. Abrir un Pull Request de `develop` a `main` e integrarlo cuando los checks aprueben.
+3. Aprobar el despliegue al entorno `production` en la pestaña **Actions**.
+4. Verificar los servicios en AWS ECS y las métricas en CloudWatch.
 
-**Demostración de bloqueo en Pull Request:**
+**Demostración de bloqueo:**
 
-1. Crear una rama (por ejemplo, `feat/test-falla-seguridad`) e introducir una falla de calidad, cobertura o seguridad.
+1. Crear una rama con una falla de pruebas, calidad o seguridad.
 2. Abrir un Pull Request hacia `main`.
-3. Verificar en GitHub que el job `1. Calidad, Cobertura y Seguridad (Policy Gate)` falla en rojo y bloquea el botón de *Merge* hacia `main`.
+3. Verificar que el *Policy Gate* falla y bloquea el *Merge*.
 
 ## Objetivos del pipeline
 
-- Automatizar la compilación y las pruebas unitarias del backend con reporte de cobertura JaCoCo.
-- Incorporar análisis estático bloqueante con SonarCloud y auditoría de vulnerabilidades con Trivy.
-- Contenerizar el microservicio y publicar imágenes versionadas por SHA en Amazon ECR.
-- Orquestar los contenedores en AWS ECS Fargate con descubrimiento de servicios mediante Service Connect.
-- Centralizar logs, alarmas (`Supletanes-5XX-Critico`), dashboard (`Dashboard-Mesh-supletanes`) y métricas CI/CD en AWS CloudWatch.
-- Garantizar la protección de la rama `main` deteniendo el flujo automáticamente ante fallas críticas de calidad o seguridad.
+- Automatizar la compilación, las pruebas unitarias y de aceptación.
+- Incorporar análisis bloqueante con SonarCloud y Trivy.
+- Contenerizar el microservicio y publicar imágenes versionadas en Amazon ECR.
+- Orquestar los contenedores en AWS ECS Fargate con Service Connect.
+- Centralizar logs, alarmas, dashboard y métricas en AWS CloudWatch.
+- Proteger la rama `main` deteniendo el flujo ante fallas críticas.
