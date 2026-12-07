@@ -8,13 +8,13 @@ Aplicación móvil diseñada para ayudar a los usuarios a gestionar su inventari
 
 ## Repositorio y estructura del proyecto
 
-- Rama utilizada para el pipeline CI/CD: `main`
+- Ramas del repositorio: `main`, `feature/*` y `hotfix/*` (con pipeline CI/CD sobre `main`)
 - Frontend Android: `frontend/`
 - Backend Spring Boot: `backend/`
 - Workflow CI/CD: `.github/workflows/main.yml`
 - Dockerfile: `backend/Dockerfile`
 - Infraestructura AWS ECS: `backend/infra/ecs/`
-- Evidencias Evaluación 3: `docs/evidencias/`
+- Evidencias Evaluación 3 / EFT: `docs/evidencias/`
 
 ## Aplicación y documentación de la API
 
@@ -48,6 +48,7 @@ Archivos principales:
 - **Base de datos:** MySQL (desplegada en ECS Fargate con Service Connect) / PostgreSQL 16 (entorno Railway).
 - **Documentación de endpoints:** Swagger UI.
 - **Verificación de salud:** Spring Boot Actuator, mediante `/actuator/health`.
+- **Manejo global de excepciones:** `GlobalExceptionHandler` (`503 Service Unavailable` ante caída de base de datos, `400 Bad Request` en validaciones/parámetros y `500 Internal Server Error` ante errores no controlados).
 
 Código fuente relacionado con alimentos:
 
@@ -94,38 +95,45 @@ Para revisar los parámetros y formatos de solicitud y respuesta, consulta Swagg
 
 El proyecto utiliza **GitHub Actions** (`.github/workflows/main.yml`) para automatizar las validaciones de calidad, auditoría de seguridad, construcción de contenedores y despliegue en **AWS ECS Fargate** con **Service Connect** y monitoreo en **AWS CloudWatch**.
 
+### Estrategia de ramas y flujo colaborativo
+
+- **`main`**: Rama principal del repositorio sobre la que opera el pipeline CI/CD y donde se integran cambios mediante **Pull Requests**.
+- **`feature/*`**: Ramas temporales para el desarrollo de nuevas funcionalidades o mejoras.
+- **`hotfix/*`**: Ramas temporales para correcciones urgentes.
+- **Trazabilidad**: El trabajo se gestiona mediante *Pull Requests* y commits descriptivos que documentan el propósito de cada cambio y mantienen el historial del repositorio.
+
 ### Flujo completo del pipeline (Commit a ECS Fargate + Service Connect)
 
 1. **Disparador y control de rama (`push` y `pull_request` hacia `main`):**
-   - Cada `pull_request` hacia `main` ejecuta obligatoriamente el job `1. Calidad, Cobertura y Seguridad (Policy Gate)`. Mediante reglas de protección de rama (*Branch Protection Rules*), GitHub bloquea el botón de *Merge* si este job falla.
-   - Al integrar cambios en `main` (`push`), se ejecuta primero el *Policy Gate* y, solo si supera todas las validaciones, se habilita el job `2. Build, Auditoría Contenedor y Despliegue en AWS ECS`.
+  - Cada `pull_request` hacia `main` ejecuta obligatoriamente el job `1. Calidad, Cobertura y Seguridad (Policy Gate)`. Mediante reglas de protección de rama (*Branch Protection Rules*), GitHub bloquea el botón de *Merge* si este job falla.
+  - Al integrar cambios en `main` (`push`), se ejecuta primero el *Policy Gate* y, solo si supera todas las validaciones, se habilita el job `2. Build, Auditoría Contenedor y Despliegue en AWS ECS`.
 2. **Pruebas unitarias y cálculo de cobertura (Maven + JaCoCo):**
-   - Se configura JDK 21 (Temurin) y se ejecuta `mvn test jacoco:report` dentro de `backend/`.
-   - Un script extrae el porcentaje de cobertura de instrucciones desde `target/site/jacoco/jacoco.csv` y lo exporta como salida del job (`coverage`).
+  - Se configura JDK 21 (Temurin) y se ejecuta `mvn test jacoco:report` dentro de `backend/`.
+  - Un script extrae el porcentaje de cobertura de instrucciones desde `target/site/jacoco/jacoco.csv` y lo exporta como salida del job (`coverage`).
 3. **Análisis estático y Quality Gate (SonarCloud — Bloqueante):**
-   - Se ejecuta `mvn sonar:sonar -Dsonar.qualitygate.wait=true`. El pipeline espera el veredicto de SonarCloud sobre código nuevo, bugs, vulnerabilidades y cobertura; si el Quality Gate falla, el flujo se detiene.
+  - Se ejecuta `mvn sonar:sonar -Dsonar.qualitygate.wait=true`. El pipeline espera el veredicto de SonarCloud sobre código nuevo, bugs, vulnerabilidades y cobertura; si el Quality Gate falla, el flujo se detiene.
 4. **Auditoría de vulnerabilidades en código y dependencias (Trivy — Bloqueante):**
-   - Se ejecuta `trivy fs --severity CRITICAL,HIGH --exit-code 1 backend`, deteniendo el pipeline ante hallazgos críticos o altos antes de construir la imagen.
+  - Se ejecuta `trivy fs --severity CRITICAL,HIGH --exit-code 1 backend`, deteniendo el pipeline ante hallazgos críticos o altos antes de construir la imagen.
 5. **Construcción, auditoría de imagen y publicación en Amazon ECR:**
-   - En el segundo job, tras autenticar credenciales AWS (`us-east-1`), se construye la imagen Docker de `./backend` etiquetada con `${{ github.sha }}`.
-   - Antes de subirla al registro, se audita la imagen compilada mediante `trivy image --severity CRITICAL --ignore-unfixed --exit-code 1` y, si aprueba, se publica en el repositorio **Amazon ECR** (`supletanes-app`).
+  - En el segundo job, tras autenticar credenciales AWS (`us-east-1`), se construye la imagen Docker de `./backend` etiquetada con `${{ github.sha }}` (con usuario no root `UID 10001` y `curl` para comprobaciones de salud).
+  - Antes de subirla al registro, se audita la imagen compilada mediante `trivy image --severity CRITICAL --ignore-unfixed --exit-code 1` y, si aprueba, se publica en el repositorio **Amazon ECR** (`supletanes-app`).
 6. **Orquestación en AWS ECS Fargate + Service Connect:**
-   - El script `backend/infra/ecs/render.sh` genera las definiciones de tareas y servicios (`td-mysql.json`, `td-app.json`, `td-client.json` y sus respectivos `svc-*.json`).
-   - Se registran las definiciones de tareas y se despliegan/actualizan los servicios en el clúster `supletanes-ecs` bajo el namespace interno `supletanes.local` (**ECS Service Connect**), permitiendo la comunicación por nombre de servicio entre `supletanes-app`, `mysql` y `client`.
-   - Se espera la estabilización de cada servicio mediante `aws ecs wait services-stable`.
+  - El script `backend/infra/ecs/render.sh` genera las definiciones de tareas y servicios (`td-mysql.json`, `td-app.json`, `td-client.json` y sus respectivos `svc-*.json`).
+  - Se registran las definiciones de tareas y se despliegan/actualizan los servicios en el clúster `supletanes-ecs` bajo el namespace interno `supletanes.local` (**ECS Service Connect**), permitiendo la comunicación por nombre de servicio entre `supletanes-app`, `mysql` y `client`.
+  - Se espera la estabilización de cada servicio mediante `aws ecs wait services-stable`.
 7. **Observabilidad y métricas personalizadas (AWS CloudWatch):**
-   - Se actualiza el dashboard `Dashboard-Mesh-supletanes` (`aws cloudwatch put-dashboard`) y se publican métricas personalizadas bajo el namespace `Supletanes/CICD`: duración del despliegue (`DeploymentDurationSeconds`) y porcentaje de cobertura (`TestCoveragePercent`).
+  - Se actualiza el dashboard `Dashboard-Mesh-supletanes` (`aws cloudwatch put-dashboard`) y se publican métricas personalizadas bajo el namespace `Supletanes/CICD`: duración del despliegue (`DeploymentDurationSeconds`) y porcentaje de cobertura (`TestCoveragePercent`).
 
 ### Herramientas y entornos
 
 | Herramienta | Función |
 |---|---|
-| GitHub y Branch Protection | Control de versiones y bloqueo de *Merge* hacia `main` |
+| GitHub, Ramas (`main`, `feature/*`, `hotfix/*`), PRs y Branch Protection | Control de versiones, flujo colaborativo y bloqueo de *Merge* hacia `main` |
 | GitHub Actions | Orquestación automatizada del pipeline CI/CD |
 | Maven y JaCoCo | Compilación, pruebas unitarias y reporte de cobertura |
 | SonarCloud | Análisis estático de código y *Quality Gate* bloqueante |
 | Trivy | Auditoría de vulnerabilidades en código/dependencias (`fs`) e imagen Docker (`image`) |
-| Docker y Amazon ECR | Empaquetado y almacenamiento versionado por SHA de commit |
+| Docker y Amazon ECR | Empaquetado (usuario no root `UID 10001` + `curl`) y almacenamiento versionado por SHA de commit |
 | AWS ECS Fargate + Service Connect | Orquestación de contenedores (`supletanes-app`, `mysql`, `client`) y descubrimiento de servicios en `supletanes.local` |
 | AWS CloudWatch | Logs de contenedores, alarmas (`Supletanes-5XX-Critico`), métricas personalizadas y dashboard (`Dashboard-Mesh-supletanes`) |
 | MySQL / PostgreSQL | Persistencia de datos en ECS Fargate / Railway |
@@ -161,8 +169,6 @@ La integración de métricas en **AWS CloudWatch** (`Dashboard-Mesh-supletanes` 
   - Monitorear la evolución del porcentaje de cobertura en cada despliegue y bloquear integraciones mediante SonarCloud y Trivy evita que código sin pruebas unitarias o con vulnerabilidades `HIGH`/`CRITICAL` llegue a producción. Si la cobertura tiende a la baja tras incorporar nuevas funcionalidades, se prioriza la creación de tests antes de continuar agregando características.
 
 ---
-
-## 3. Declaración de Uso de Inteligencia Artificial
 
 ## 3. Declaración de Uso de Inteligencia Artificial
 
